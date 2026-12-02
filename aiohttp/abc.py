@@ -43,6 +43,24 @@ class AbstractRouter(ABC):
         """Freeze router."""
         self._frozen = True
 
+    def publish_initial_generation(self) -> Any:
+        """Publish the first frozen route view after freezing.
+
+        Routers without generation support (the default) have nothing to
+        snapshot and return ``None``;
+        :class:`~aiohttp.web_urldispatcher.UrlDispatcher` overrides this to
+        publish its first :class:`~aiohttp.web_urldispatcher.RouteGeneration`.
+        """
+        return None
+
+    async def shutdown_generations(self) -> None:
+        """Release route generations on shutdown.
+
+        Routers without generation support (the default) have nothing to
+        release; :class:`~aiohttp.web_urldispatcher.UrlDispatcher` overrides
+        this to shut its generations down in reverse order.
+        """
+
     @abstractmethod
     async def resolve(self, request: Request) -> "AbstractMatchInfo":
         """Return MATCH_INFO for given request"""

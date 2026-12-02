@@ -512,4 +512,8 @@ class AppRunner(BaseRunner[Request]):
         )
 
     async def _cleanup_server(self) -> None:
+        # Shut route generations down in reverse publication order so the
+        # newest hot-added resources are released first; each generation waits
+        # for the requests still resolved against it to drain.
+        await self._app.router.shutdown_generations()
         await self._app.cleanup()

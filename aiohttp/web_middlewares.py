@@ -26,7 +26,14 @@ _Func = TypeVar("_Func")
 async def _check_request_resolves(request: Request, path: str) -> tuple[bool, Request]:
     alt_request = request.clone(rel_url=path)
 
-    match_info = await request.app.router.resolve(alt_request)
+    # This is a probe for an alternative path, not the request being served,
+    # so use the non-counting internal resolver when available; fall back to
+    # the public interface for routers without generation support.
+    router = request.app.router
+    if hasattr(router, "_resolve"):
+        match_info = await router._resolve(alt_request, _nested=True)
+    else:
+        match_info = await router.resolve(alt_request)
     alt_request._match_info = match_info
 
     if match_info.http_exception is None:

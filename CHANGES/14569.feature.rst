@@ -1,0 +1,7 @@
+Added frozen route generations to :class:`~aiohttp.web.UrlDispatcher` so a
+running application can hot-add routes via
+:meth:`~aiohttp.web.UrlDispatcher.publish_generation` without changing the
+routing of requests already in flight. :class:`~aiohttp.web.AppRunner` now
+releases the generations in reverse order on shutdown, waiting for the
+requests resolved against each one to drain before running its cleanup
+callbacks -- by :user:`cyanWinter-coder`.

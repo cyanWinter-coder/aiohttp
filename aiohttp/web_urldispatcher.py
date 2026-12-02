@@ -55,6 +55,7 @@ __all__ = (
     "AbstractRoute",
     "ResourceRoute",
     "StaticResource",
+    "RouteGeneration",
     "View",
 )
 
@@ -213,7 +214,13 @@ class AbstractRoute(abc.ABC):
 
 class UrlMappingMatchInfo(dict[str, str], AbstractMatchInfo):
 
-    __slots__ = ("_route", "_apps", "_current_app", "_frozen")
+    __slots__ = (
+        "_route",
+        "_apps",
+        "_current_app",
+        "_frozen",
+        "_generation",
+    )
 
     def __init__(self, match_dict: dict[str, str], route: AbstractRoute) -> None:
         super().__init__(match_dict)
@@ -221,6 +228,12 @@ class UrlMappingMatchInfo(dict[str, str], AbstractMatchInfo):
         self._apps: list[Application] = []
         self._current_app: Application | None = None
         self._frozen = False
+        self._generation: "RouteGeneration | None" = None
+
+    @property
+    def generation(self) -> "RouteGeneration | None":
+        """The route generation the request was resolved against, if any."""
+        return self._generation
 
     @property
     def handler(self) -> Handler:
@@ -739,7 +752,7 @@ class PrefixedSubAppResource(PrefixResource):
         return {"app": self._app, "prefix": self._prefix}
 
     async def resolve(self, request: Request) -> _Resolve:
-        match_info = await self._app.router.resolve(request)
+        match_info = await self._app.router._resolve(request, _nested=True)
         match_info.add_app(self._app)
         if isinstance(match_info.http_exception, HTTPMethodNotAllowed):
             methods = match_info.http_exception.allowed_methods
@@ -855,7 +868,7 @@ class MatchedSubAppResource(PrefixedSubAppResource):
     async def resolve(self, request: Request) -> _Resolve:
         if not await self._rule.match(request):
             return None, set()
-        match_info = await self._app.router.resolve(request)
+        match_info = await self._app.router._resolve(request, _nested=True)
         match_info.add_app(self._app)
         if isinstance(match_info.http_exception, HTTPMethodNotAllowed):
             methods = match_info.http_exception.allowed_methods
@@ -950,6 +963,111 @@ class View(AbstractView):
         raise HTTPMethodNotAllowed(self.request.method, allowed_methods)
 
 
+class RouteGeneration:
+    """An immutable view of the routes registered at one point in time.
+
+    A generation freezes the resource snapshot it was published with, so a
+    request keeps seeing a stable route table for its whole lifetime while a
+    hot addition is published as a new generation. ``in_flight`` tracks the
+    requests still resolved against the generation, which allows a runner to
+    wait for them to drain before running the generation's cleanup callbacks
+    in reverse publication order.
+    """
+
+    __slots__ = (
+        "id",
+        "_resources",
+        "_named_resources",
+        "_resource_index",
+        "_matched_sub_app_resources",
+        "_on_cleanup",
+        "in_flight",
+        "_closed",
+    )
+
+    def __init__(
+        self,
+        generation_id: int,
+        resources: list[AbstractResource],
+        named_resources: Mapping[str, AbstractResource],
+        resource_index: Mapping[str, list[AbstractResource]],
+        matched_sub_app_resources: list["MatchedSubAppResource"],
+        on_cleanup: Iterable[Callable[[], Awaitable[None]]] = (),
+    ) -> None:
+        self.id = generation_id
+        # The snapshots are copies of the dispatcher's structures; published
+        # generations never mutate them, later generations get their own.
+        self._resources = tuple(resources)
+        self._named_resources = dict(named_resources)
+        self._resource_index = {
+            key: list(indexed) for key, indexed in resource_index.items()
+        }
+        self._matched_sub_app_resources = list(matched_sub_app_resources)
+        self._on_cleanup = list(on_cleanup)
+        self.in_flight = 0
+        self._closed = False
+
+    @property
+    def resources(self) -> tuple[AbstractResource, ...]:
+        return self._resources
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    async def resolve(self, request: Request) -> _Resolve:
+        resource_index = self._resource_index
+        allowed_methods: set[str] = set()
+
+        for resource in self._matched_sub_app_resources:
+            match_dict, allowed = await resource.resolve(request)
+            if match_dict is not None:
+                return match_dict, allowed
+            allowed_methods |= allowed
+
+        url_part = request.rel_url.path_safe
+        while url_part:
+            for candidate in resource_index.get(url_part, ()):
+                match_dict, allowed = await candidate.resolve(request)
+                if match_dict is not None:
+                    return match_dict, allowed
+                allowed_methods |= allowed
+            if url_part == "/":
+                break
+            url_part = url_part.rpartition("/")[0] or "/"
+
+        if allowed_methods:
+            return None, allowed_methods
+        return None, set()
+
+    def add_cleanup_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
+        """Register a coroutine to run when the generation is shut down."""
+        if self._closed:
+            raise RuntimeError(
+                "Cannot add a cleanup callback to a closed route generation"
+            )
+        self._on_cleanup.append(callback)
+
+    async def shutdown(self) -> None:
+        """Run the generation's cleanup callbacks in reverse registration."""
+        if self._closed:
+            return
+        self._closed = True
+        errors = []
+        for callback in reversed(self._on_cleanup):
+            try:
+                await callback()
+            except (Exception, asyncio.CancelledError) as exc:
+                errors.append(exc)
+        if errors:
+            # Imported lazily to avoid the web_app <-> web_urldispatcher cycle.
+            from .web_app import CleanupError
+
+            if len(errors) == 1:
+                raise errors[0]
+            raise CleanupError("Multiple errors on generation cleanup", errors)
+
+
 class ResourcesView(Sized, Iterable[AbstractResource], Container[AbstractResource]):
     def __init__(self, resources: list[AbstractResource]) -> None:
         self._resources = resources
@@ -991,8 +1109,47 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         self._named_resources: dict[str, AbstractResource] = {}
         self._resource_index: dict[str, list[AbstractResource]] = {}
         self._matched_sub_app_resources: list[MatchedSubAppResource] = []
+        self._generations: list[RouteGeneration] = []
+        self._current_generation: RouteGeneration | None = None
+        self._generation_seq = 0
+        self._generation_cleanup: list[Callable[[], Awaitable[None]]] = []
+
+    @property
+    def current_generation(self) -> RouteGeneration | None:
+        """The generation that new requests are resolved against."""
+        return self._current_generation
+
+    @property
+    def generations(self) -> tuple[RouteGeneration, ...]:
+        return tuple(self._generations)
 
     async def resolve(self, request: Request) -> UrlMappingMatchInfo:
+        return await self._resolve(request)
+
+    async def _resolve(
+        self, request: Request, *, _nested: bool = False
+    ) -> UrlMappingMatchInfo:
+        if self._current_generation is not None:
+            generation = self._current_generation
+            # Only the outermost router counts a request: sub-application
+            # routers resolve recursively through PrefixedSubAppResource, so
+            # counting there would inflate in_flight for generations nobody
+            # releases. The matching application releases this in _handle().
+            if not _nested:
+                generation.in_flight += 1
+            match_dict, generation_allowed = await generation.resolve(request)
+            if match_dict is not None:
+                if not _nested:
+                    match_dict._generation = generation
+                return match_dict
+            if not _nested:
+                generation.in_flight -= 1
+            if generation_allowed:
+                return MatchInfoError(
+                    HTTPMethodNotAllowed(request.method, generation_allowed)
+                )
+            return MatchInfoError(self.HTTP_NOT_FOUND)
+
         resource_index = self._resource_index
         allowed_methods: set[str] = set()
 
@@ -1061,6 +1218,9 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         if self.frozen:
             raise RuntimeError("Cannot register a resource into frozen router.")
 
+        self._register_resource(resource)
+
+    def _register_resource(self, resource: AbstractResource) -> None:
         name = resource.name
 
         if name is not None:
@@ -1092,6 +1252,72 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
             self._matched_sub_app_resources.append(resource)
         else:
             self.index_resource(resource)
+
+    def add_generation_cleanup_callback(
+        self, callback: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Register a cleanup callback for the next published generation.
+
+        Callbacks registered before the next :meth:`publish_generation` (or
+        :meth:`freeze`) run when that generation is shut down, in reverse
+        publication order. After freeze they attach to the current generation
+        so they are released with it.
+        """
+        if self._current_generation is not None:
+            self._current_generation.add_cleanup_callback(callback)
+        else:
+            self._generation_cleanup.append(callback)
+
+    def _snapshot_generation(
+        self, on_cleanup: Iterable[Callable[[], Awaitable[None]]]
+    ) -> RouteGeneration:
+        self._generation_seq += 1
+        return RouteGeneration(
+            self._generation_seq,
+            self._resources,
+            self._named_resources,
+            self._resource_index,
+            self._matched_sub_app_resources,
+            on_cleanup,
+        )
+
+    def publish_generation(
+        self, resources: Iterable[AbstractResource] = ()
+    ) -> RouteGeneration:
+        """Hot-add resources by publishing a new frozen route view.
+
+        Every resource already registered stays reachable; the new resources
+        are layered on top and the published generation becomes the view new
+        requests are resolved against. Requests in flight keep using the
+        generation they started with.
+        """
+        if self.frozen:
+            # The initial freeze() already froze the earlier resources; only
+            # the newly registered ones need freezing now.
+            for resource in resources:
+                resource.freeze()
+        for resource in resources:
+            self._register_resource(resource)
+        generation = self._snapshot_generation(self._generation_cleanup)
+        self._generation_cleanup = []
+        self._generations.append(generation)
+        self._current_generation = generation
+        return generation
+
+    async def shutdown_generations(self) -> None:
+        """Shut down generations in reverse order, waiting for requests to drain.
+
+        For each generation, the coroutine waits until no request resolved
+        against it is in flight, then runs that generation's cleanup
+        callbacks. Callers stop accepting new requests first.
+        """
+        for generation in reversed(self._generations):
+            while generation.in_flight:
+                await asyncio.sleep(0)
+            await generation.shutdown()
+        self._generations.clear()
+        self._current_generation = None
+        self._generation_cleanup.clear()
 
     def _get_resource_index_key(self, resource: AbstractResource) -> str:
         """Return a key to index the resource in the resource index."""
@@ -1231,9 +1457,25 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         return self.add_route(hdrs.METH_ANY, path, handler, **kwargs)
 
     def freeze(self) -> None:
+        # Only flip the frozen flag here; the first generation is published by
+        # Application.freeze() once every parent has finished propagating
+        # prefixes into nested sub-applications. Publishing earlier would
+        # snapshot index entries that a later add_prefix() still mutates.
+        if self._frozen:
+            return
         super().freeze()
         for resource in self._resources:
             resource.freeze()
+
+    def publish_initial_generation(self) -> RouteGeneration:
+        """Publish the first generation from the current resources."""
+        if self._generations:
+            return self._current_generation  # type: ignore[return-value]
+        generation = self._snapshot_generation(self._generation_cleanup)
+        self._generation_cleanup = []
+        self._generations.append(generation)
+        self._current_generation = generation
+        return generation
 
     def add_routes(self, routes: Iterable[AbstractRouteDef]) -> list[AbstractRoute]:
         """Append routes to route table.

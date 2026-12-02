@@ -2127,6 +2127,84 @@ Application and Router
 
           app.router.named_resources()["name"]
 
+   .. method:: publish_generation(resources=())
+
+      Hot-add *resources* to a running application by publishing a new
+      :class:`RouteGeneration`.
+
+      The router freezes a *view* of every resource registered so far when
+      the application starts (the first generation). A request keeps
+      resolving against the generation that was current when it arrived for
+      its whole lifetime, so adding routes never changes the routing of a
+      request already in flight. The returned generation becomes the view new
+      requests are resolved against; all resources from earlier generations
+      stay reachable.
+
+      Direct calls to :meth:`add_route` / :meth:`add_resource` keep raising
+      :class:`RuntimeError` on a frozen router; hot additions go through this
+      method instead.
+
+      :param resources: an iterable of already-created
+                        :class:`AbstractResource` instances to add.
+
+      :returns: the newly published :class:`RouteGeneration`.
+
+      .. versionadded:: 4.0
+
+   .. method:: add_generation_cleanup_callback(callback)
+
+      Register a coroutine *callback* (taking no arguments) to run when the
+      next published generation is shut down. Callbacks fire in reverse
+      publication order during runner shutdown, after the requests resolved
+      against that generation have drained.
+
+      Called before the application starts, the callback attaches to the
+      first generation; afterwards it attaches to the generation currently
+      being served.
+
+      .. versionadded:: 4.0
+
+   .. method:: shutdown_generations()
+
+      Shut every :class:`RouteGeneration` down in reverse publication order.
+      For each generation the coroutine waits until no request resolved
+      against it is in flight, then runs its cleanup callbacks.
+      :class:`AppRunner` calls this automatically while stopping, so user
+      code rarely needs to call it directly.
+
+      .. versionadded:: 4.0
+
+   .. attribute:: current_generation
+
+      The :class:`RouteGeneration` that new requests are resolved against,
+      or ``None`` until the application is frozen.
+
+      .. versionadded:: 4.0
+
+
+.. class:: RouteGeneration()
+   :canonical: aiohttp.web_urldispatcher.RouteGeneration
+
+   An immutable snapshot of the routes reachable at one point in time.
+
+   Instances are created by :meth:`UrlDispatcher.publish_generation` and by
+   :meth:`~aiohttp.abc.AbstractRouter.publish_initial_generation`; they are
+   not meant to be instantiated directly.
+
+   .. attribute:: id
+
+      A 1-based monotonically increasing generation number.
+
+   .. attribute:: in_flight
+
+      Number of requests currently resolved against this generation.
+
+   .. attribute:: resources
+
+      A tuple of the :class:`AbstractResource` instances in this view.
+
+   .. versionadded:: 4.0
+
 
 .. _aiohttp-web-resource:
 

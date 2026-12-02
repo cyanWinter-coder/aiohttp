@@ -249,6 +249,10 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
 
         self.pre_freeze()
         self._frozen = True
+        # All sub-app prefixes have been propagated by now, so the router's
+        # index is in its final shape and the first route generation can be
+        # snapshotted.
+        self._router.publish_initial_generation()
         for subapp in self._subapps:
             subapp.freeze()
 
@@ -377,26 +381,35 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
         match_info.add_app(self)
         match_info.freeze()
 
-        request._match_info = match_info
+        # If the request was resolved against a frozen route generation, keep
+        # it counted until the whole handling finishes so runner shutdown can
+        # wait for it to drain before releasing that generation. Custom
+        # routers' match infos may not carry a generation at all.
+        generation = getattr(match_info, "generation", None)
+        try:
+            request._match_info = match_info
 
-        if request.headers.get(hdrs.EXPECT):
-            resp = await match_info.expect_handler(request)
-            await request.writer.drain()
-            if resp is not None:
-                return resp
+            if request.headers.get(hdrs.EXPECT):
+                resp = await match_info.expect_handler(request)
+                await request.writer.drain()
+                if resp is not None:
+                    return resp
 
-        handler = match_info.handler
+            handler = match_info.handler
 
-        if self._run_middlewares:
-            # If its a SystemRoute, don't cache building the middlewares since
-            # they are constructed for every MatchInfoError as a new handler
-            # is made each time.
-            if isinstance(match_info.route, SystemRoute):
-                handler = _build_middlewares(handler, match_info.apps)
-            else:
-                handler = _cached_build_middleware(handler, match_info.apps)
+            if self._run_middlewares:
+                # If its a SystemRoute, don't cache building the middlewares since
+                # they are constructed for every MatchInfoError as a new handler
+                # is made each time.
+                if isinstance(match_info.route, SystemRoute):
+                    handler = _build_middlewares(handler, match_info.apps)
+                else:
+                    handler = _cached_build_middleware(handler, match_info.apps)
 
-        return await handler(request)
+            return await handler(request)
+        finally:
+            if generation is not None:
+                generation.in_flight -= 1
 
     def __call__(self) -> "Application":
         """gunicorn compatibility"""
