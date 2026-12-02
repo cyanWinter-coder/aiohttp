@@ -208,7 +208,10 @@ Multipart reference
 
    Multipart body writer.
 
-   ``boundary`` may be an ASCII-only string.
+   ``boundary`` may be an ASCII-only string. If omitted, a random boundary
+   is generated; if the generated boundary is found in the in-memory
+   content of an appended part, a new one is generated automatically so the
+   delimiter cannot collide with the payload.
 
    .. attribute:: boundary
 

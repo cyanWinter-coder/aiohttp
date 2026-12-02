@@ -2725,7 +2725,8 @@ FormData
 A :class:`FormData` object contains the form data and also handles
 encoding it into a body that is either ``multipart/form-data`` or
 ``application/x-www-form-urlencoded``. ``multipart/form-data`` is
-used if at least one field is an :class:`io.IOBase` object or was
+used if at least one field is an :class:`io.IOBase` object, an
+async iterable (e.g. an async file stream), or was
 added with at least one optional argument to :meth:`add_field<aiohttp.FormData.add_field>`
 (``content_type``, ``filename``, or ``content_transfer_encoding``).
 Otherwise, ``application/x-www-form-urlencoded`` is used.
@@ -2768,6 +2769,10 @@ on being called.
                     - :class:`str`
                     - :class:`bytes`, :class:`bytearray`, or :class:`memoryview`
                     - :class:`io.IOBase`, e.g. a file-like object
+                    - :class:`collections.abc.AsyncIterable`, e.g. an async
+                      file stream such as an aiofiles object. The stream is
+                      consumed at most once and its reader is released when
+                      the payload is closed.
 
       :param str content_type: The field's content-type header (optional)
 
@@ -2778,7 +2783,8 @@ on being called.
                            unless ``content_transfer_encoding`` is specified.
 
                            If ``filename`` is not set and ``value`` is an :class:`io.IOBase`
-                           object, the filename is extracted from the object if possible.
+                           object or an async iterable, the filename is extracted
+                           from the object if possible.
 
       :param str content_transfer_encoding: The field's content-transfer-encoding
                                             header (optional)
@@ -2790,6 +2796,7 @@ on being called.
       :param fields: An iterable containing:
 
                      - :class:`io.IOBase`, e.g. a file-like object
+                     - :class:`collections.abc.AsyncIterable`, e.g. an async file stream
                      - :class:`multidict.MultiDict` or :class:`multidict.MultiDictProxy`
                      - :class:`tuple` or :class:`list` of length two, containing a name-value pair
 

@@ -1442,3 +1442,203 @@ async def test_empty_bytes_payload_is_reusable() -> None:
         assert empty_payload.size == 0, f"size changed on write {i+1}"
 
     assert empty_payload.headers == CIMultiDict(initial_headers)
+
+
+class AsyncFileStream:
+    """Async file-like stream wrapping a real file, aiofiles-style."""
+
+    def __init__(self, fileobj: io.BufferedReader, name: str) -> None:
+        self._file = fileobj
+        self.name = name
+        self.chunk_size = 4
+        self.close_called = False
+
+    def fileno(self) -> int:
+        return self._file.fileno()
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncIterator[bytes]:
+        while chunk := await asyncio.to_thread(self._file.read, self.chunk_size):
+            yield chunk
+
+    async def close(self) -> None:
+        self.close_called = True
+        await asyncio.to_thread(self._file.close)
+
+
+async def _make_async_file_stream(
+    tmp_path: Path, content: bytes, name: str = "data.bin"
+) -> AsyncFileStream:
+    fpath = tmp_path / name
+    await asyncio.to_thread(fpath.write_bytes, content)
+    fileobj = await asyncio.to_thread(open, fpath, "rb")
+    return AsyncFileStream(fileobj, str(fpath))
+
+
+async def test_async_iterable_payload_size_from_fileno(tmp_path: Path) -> None:
+    """Size of an async file stream is determined from its file descriptor."""
+    stream = await _make_async_file_stream(tmp_path, b"0123456789")
+    p = payload.AsyncIterablePayload(stream)
+
+    assert p.size == 10
+
+    writer = MockStreamWriter()
+    await p.write_with_length(writer, None)
+    assert writer.get_written_bytes() == b"0123456789"
+
+    await p.close()
+
+
+async def test_async_iterable_payload_size_unknown_without_fileno() -> None:
+    """Async iterables without a file descriptor have an unknown size."""
+
+    async def gen() -> AsyncIterator[bytes]:
+        yield b"data"
+
+    p = payload.AsyncIterablePayload(gen())
+    assert p.size is None
+    await p.close()
+
+
+async def test_async_iterable_payload_size_shrinks_raises(tmp_path: Path) -> None:
+    """A stream ending before its announced size must not send a truncated body."""
+    stream = await _make_async_file_stream(tmp_path, b"0123456789")
+
+    class ShortStream(AsyncFileStream):
+        async def _iterate(self) -> AsyncIterator[bytes]:
+            yield b"01234"  # Only 5 of the 10 announced bytes
+
+    stream = ShortStream(stream._file, stream.name)
+    p = payload.AsyncIterablePayload(stream)
+    assert p.size == 10
+
+    writer = MockStreamWriter()
+    with pytest.raises(RuntimeError, match="size changed while reading"):
+        await p.write_with_length(writer, None)
+
+    # The reader was released so the partial stream cannot be replayed.
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert stream.close_called
+    assert p.consumed is True
+    await p.close()
+
+
+async def test_async_iterable_payload_size_grows_raises(tmp_path: Path) -> None:
+    """A stream yielding more than its announced size must fail the write."""
+    stream = await _make_async_file_stream(tmp_path, b"01234")
+
+    class GrowingStream(AsyncFileStream):
+        async def _iterate(self) -> AsyncIterator[bytes]:
+            yield b"01234"
+            yield b"56789"  # More than the 5 announced bytes
+
+    stream = GrowingStream(stream._file, stream.name)
+    p = payload.AsyncIterablePayload(stream)
+    assert p.size == 5
+
+    writer = MockStreamWriter()
+    with pytest.raises(RuntimeError, match="size changed while reading"):
+        await p.write_with_length(writer, None)
+
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert stream.close_called
+    assert p.consumed is True
+    await p.close()
+
+
+async def test_async_iterable_payload_cancel_releases_reader() -> None:
+    """Cancelling a write releases the reader instead of leaking it."""
+    closed = asyncio.Event()
+
+    async def gen() -> AsyncIterator[bytes]:
+        try:
+            yield b"start"
+            await asyncio.sleep(60)
+            yield b"never"
+        finally:
+            closed.set()
+
+    p = payload.AsyncIterablePayload(gen())
+    writer = MockStreamWriter()
+    task = asyncio.create_task(p.write_with_length(writer, None))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await asyncio.wait_for(closed.wait(), timeout=1)
+    # The partially drained stream cannot be replayed.
+    assert p.consumed is True
+
+
+async def test_async_iterable_payload_close_releases_reader(tmp_path: Path) -> None:
+    """close() releases both the async iterator and the underlying stream."""
+    stream = await _make_async_file_stream(tmp_path, b"0123456789")
+    p = payload.AsyncIterablePayload(stream)
+
+    await p.close()
+    # The close of the async stream is scheduled, let it run.
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert stream.close_called
+    # Without cached content the payload cannot be reused after close.
+    assert p.consumed is True
+
+    # close() is idempotent
+    await p.close()
+
+
+async def test_async_iterable_payload_close_releases_async_generator() -> None:
+    """close() releases an async generator reader."""
+    closed = asyncio.Event()
+
+    async def gen() -> AsyncIterator[bytes]:
+        try:
+            yield b"first"
+            yield b"second"
+        finally:
+            closed.set()
+
+    p = payload.AsyncIterablePayload(gen())
+    # Start the stream so the generator has resources to release.
+    assert p._iter is not None
+    assert await anext(p._iter) == b"first"
+
+    await p.close()
+    await asyncio.wait_for(closed.wait(), timeout=1)
+    assert p.consumed is True
+
+
+async def test_async_iterable_payload_close_keeps_cache_reusable() -> None:
+    """Content cached via as_bytes() stays available after close()."""
+
+    async def gen() -> AsyncIterator[bytes]:
+        yield b"cached "
+        yield b"data"
+
+    p = payload.AsyncIterablePayload(gen())
+    assert await p.as_bytes() == b"cached data"
+
+    await p.close()
+    # Cached content can still be replayed after the reader is released.
+    assert p.consumed is False
+    writer = MockStreamWriter()
+    await p.write_with_length(writer, None)
+    assert writer.get_written_bytes() == b"cached data"
+
+
+async def test_async_iterable_payload_peek_content() -> None:
+    """_peek_content only returns content once it is cached."""
+
+    async def gen() -> AsyncIterator[bytes]:
+        yield b"data"
+
+    p = payload.AsyncIterablePayload(gen())
+    assert p._peek_content() is None
+    assert await p.as_bytes() == b"data"
+    assert p._peek_content() == b"data"
+    await p.close()

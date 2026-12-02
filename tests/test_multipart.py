@@ -2303,3 +2303,129 @@ async def test_multipart_writer_consumed_follows_body_part_reader() -> None:
 
         assert part.consumed is True
         assert writer.consumed is True
+
+
+class _FakeUUID:
+    def __init__(self, hex: str) -> None:
+        self.hex = hex
+
+
+def test_multipart_writer_boundary_regenerated_on_conflict() -> None:
+    """A random boundary colliding with part content must be regenerated."""
+    bad = "aaaabbbbccccddddeeeeffff00001111"
+    good = "22223333444455556666777788889999"
+    seq = iter([bad, good])
+    with mock.patch(
+        "aiohttp.multipart.uuid.uuid4", side_effect=lambda: _FakeUUID(next(seq))
+    ):
+        writer = aiohttp.MultipartWriter("form-data")
+        assert writer.boundary == bad
+        writer.append(f"content containing --{bad} inside".encode())
+
+    assert writer.boundary == good
+    assert good in writer.headers[CONTENT_TYPE]
+    assert bad not in writer.headers[CONTENT_TYPE]
+
+
+def test_multipart_writer_boundary_regenerated_multiple_times() -> None:
+    """Regeneration keeps going until no part content collides."""
+    bad1 = "aaaabbbbccccddddeeeeffff00001111"
+    bad2 = "bbbbccccddddeeeeffff000011112222"
+    good = "ccccddddeeeeffff0000111122223333"
+    seq = iter([bad1, bad2, good])
+    with mock.patch(
+        "aiohttp.multipart.uuid.uuid4", side_effect=lambda: _FakeUUID(next(seq))
+    ):
+        writer = aiohttp.MultipartWriter("form-data")
+        writer.append(f"--{bad1}".encode())
+        writer.append(f"--{bad2}".encode())
+
+    assert writer.boundary == good
+
+
+def test_multipart_writer_user_boundary_not_regenerated() -> None:
+    """A user-supplied boundary is never regenerated, even on conflict."""
+    with mock.patch(
+        "aiohttp.multipart.uuid.uuid4",
+        side_effect=AssertionError("must not regenerate"),
+    ):
+        writer = aiohttp.MultipartWriter("form-data", boundary="myboundary")
+        writer.append(b"--myboundary in content")
+
+    assert writer.boundary == "myboundary"
+    assert "myboundary" in writer.headers[CONTENT_TYPE]
+
+
+def test_multipart_writer_boundary_no_conflict_no_regeneration() -> None:
+    """Content that does not contain the boundary leaves it unchanged."""
+    fixed = "aaaabbbbccccddddeeeeffff00001111"
+    with mock.patch(
+        "aiohttp.multipart.uuid.uuid4", return_value=_FakeUUID(fixed)
+    ) as uuid4:
+        writer = aiohttp.MultipartWriter("form-data")
+        writer.append(b"harmless content")
+
+    assert writer.boundary == fixed
+    uuid4.assert_called_once_with()
+
+
+async def test_multipart_writer_boundary_conflict_in_cached_async_part() -> None:
+    """Boundary conflicts are detected in cached async-iterable part content."""
+    bad = "aaaabbbbccccddddeeeeffff00001111"
+    good = "22223333444455556666777788889999"
+
+    async def gen() -> AsyncIterator[bytes]:
+        yield f"--{bad}".encode()
+
+    part = payload.AsyncIterablePayload(gen())
+    await part.as_bytes()  # cache the content so it can be inspected
+
+    seq = iter([bad, good])
+    with mock.patch(
+        "aiohttp.multipart.uuid.uuid4", side_effect=lambda: _FakeUUID(next(seq))
+    ):
+        writer = aiohttp.MultipartWriter("form-data")
+        writer.append_payload(part)
+
+    assert writer.boundary == good
+    await writer.close()
+
+
+async def test_multipart_writer_close_releases_async_readers() -> None:
+    """MultipartWriter.close() releases the readers of async stream parts."""
+    closed = asyncio.Event()
+
+    async def gen() -> AsyncIterator[bytes]:
+        try:
+            yield b"first"
+            yield b"second"
+        finally:
+            closed.set()
+
+    writer = aiohttp.MultipartWriter("form-data")
+    part = writer.append(gen())
+    # Start the stream so the generator has resources to release.
+    assert part._iter is not None
+    assert await anext(part._iter) == b"first"
+
+    await writer.close()
+    await asyncio.wait_for(closed.wait(), timeout=1)
+    assert part.consumed is True
+
+
+async def test_multipart_writer_serialization_after_boundary_regeneration() -> None:
+    """The serialized body uses the regenerated boundary and stays parseable."""
+    bad = "aaaabbbbccccddddeeeeffff00001111"
+    good = "22223333444455556666777788889999"
+    seq = iter([bad, good])
+    with mock.patch(
+        "aiohttp.multipart.uuid.uuid4", side_effect=lambda: _FakeUUID(next(seq))
+    ):
+        writer = aiohttp.MultipartWriter("form-data")
+        writer.append(f"--{bad}".encode())
+        writer.append(b"plain content")
+
+    body = await writer.as_bytes()
+    assert f"--{good}".encode() in body
+    # The old boundary only remains as inert part content.
+    assert body.count(f"--{bad}".encode()) == 1

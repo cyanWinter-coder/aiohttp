@@ -1,4 +1,6 @@
+import asyncio
 import io
+from collections.abc import AsyncIterator
 from unittest import mock
 
 import pytest
@@ -316,3 +318,158 @@ async def test_formdata_reusability_with_io_fields(
 
     # Should produce identical results
     assert result1 == result2
+
+
+async def test_formdata_async_iterable_field_is_multipart(
+    buf: bytearray, writer: StreamWriter
+) -> None:
+    async def gen() -> AsyncIterator[bytes]:
+        yield b"async "
+        yield b"content"
+
+    form = FormData()
+    form.add_field("name", "value")
+    form.add_field("file", gen())
+    assert form.is_multipart
+
+    payload = form()
+    await payload.write(writer)
+    body = bytes(buf)
+    assert b'name="name"' in body
+    assert b"value" in body
+    assert b'name="file"; filename="file"' in body
+    assert b"async content" in body
+
+
+async def test_formdata_async_iterable_filename_from_name(
+    buf: bytearray, writer: StreamWriter
+) -> None:
+    class AsyncFile:
+        name = "/tmp/some/path/report.bin"
+
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            return self._gen()
+
+        async def _gen(self) -> AsyncIterator[bytes]:
+            yield b"data"
+
+    form = FormData()
+    form.add_field("file", AsyncFile())
+    assert form.is_multipart
+
+    payload = form()
+    await payload.write(writer)
+    assert b'filename="report.bin"' in bytes(buf)
+
+
+async def test_formdata_async_iterable_explicit_filename(
+    buf: bytearray, writer: StreamWriter
+) -> None:
+    async def gen() -> AsyncIterator[bytes]:
+        yield b"data"
+
+    form = FormData()
+    form.add_field("file", gen(), filename="upload.bin")
+    payload = form()
+    await payload.write(writer)
+    assert b'filename="upload.bin"' in bytes(buf)
+
+
+async def test_formdata_async_iterable_in_constructor_fields(
+    buf: bytearray, writer: StreamWriter
+) -> None:
+    async def gen() -> AsyncIterator[bytes]:
+        yield b"ctor content"
+
+    form = FormData([("file", gen())])
+    assert form.is_multipart
+
+    payload = form()
+    await payload.write(writer)
+    body = bytes(buf)
+    assert b'name="file"' in body
+    assert b"ctor content" in body
+
+
+async def test_formdata_bare_async_iterable_in_fields(
+    buf: bytearray, writer: StreamWriter
+) -> None:
+    class AsyncFile:
+        name = "/tmp/data.bin"
+
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            return self._gen()
+
+        async def _gen(self) -> AsyncIterator[bytes]:
+            yield b"bare content"
+
+    form = FormData([AsyncFile()])
+    assert form.is_multipart
+
+    payload = form()
+    await payload.write(writer)
+    body = bytes(buf)
+    assert b'filename="data.bin"' in body
+    assert b"bare content" in body
+
+
+async def test_formdata_async_file_stream_upload(aiohttp_client: AiohttpClient) -> None:
+    async def handler(request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        fields = {}
+        while part := await reader.next():
+            fields[part.name] = (await part.read()).decode()
+        return web.json_response(fields)
+
+    app = web.Application()
+    app.add_routes([web.post("/", handler)])
+    client = await aiohttp_client(app)
+
+    async def gen() -> AsyncIterator[bytes]:
+        yield b"async "
+        yield b"file content"
+
+    data = FormData()
+    data.add_field("name", "value")
+    data.add_field("file", gen(), filename="test.txt")
+
+    resp = await client.post("/", data=data)
+    assert resp.status == 200
+    result = await resp.json()
+    assert result == {"name": "value", "file": "async file content"}
+
+
+async def test_formdata_async_stream_released_after_request(
+    aiohttp_client: AiohttpClient,
+) -> None:
+    async def handler(request: web.Request) -> web.Response:
+        await request.read()
+        return web.Response()
+
+    app = web.Application()
+    app.add_routes([web.post("/", handler)])
+    client = await aiohttp_client(app)
+
+    released = False
+
+    class AsyncFile:
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            return self._gen()
+
+        async def _gen(self) -> AsyncIterator[bytes]:
+            yield b"streamed"
+
+        async def close(self) -> None:
+            nonlocal released
+            released = True
+
+    data = FormData()
+    data.add_field("file", AsyncFile(), filename="test.txt")
+
+    resp = await client.post("/", data=data)
+    assert resp.status == 200
+    resp.release()
+    # The request body is closed once the request finishes, which releases
+    # the readers of async file stream fields.
+    await asyncio.sleep(0.1)
+    assert released

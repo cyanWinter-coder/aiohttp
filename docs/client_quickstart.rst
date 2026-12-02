@@ -340,6 +340,17 @@ for supported format information.
 
 .. seealso:: :ref:`aiohttp-multipart`
 
+Form fields also accept async iterables (e.g. an async file stream or an
+async generator) as values, which are streamed as multipart parts::
+
+    async def file_stream():
+        yield b"streamed content"
+
+    data = aiohttp.FormData()
+    data.add_field('file', file_stream(), filename='data.bin')
+
+    await session.post(url, data=data)
+
 
 Streaming uploads
 =================

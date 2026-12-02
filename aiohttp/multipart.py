@@ -1011,6 +1011,7 @@ class MultipartWriter(Payload):
     _autoclose = True  # No file handles, just collects parts in memory
 
     def __init__(self, subtype: str = "mixed", boundary: str | None = None) -> None:
+        self._random_boundary = boundary is None
         boundary = boundary if boundary is not None else uuid.uuid4().hex
         # The underlying Payload API demands a str (utf-8), not bytes,
         # so we need to ensure we don't lose anything during conversion.
@@ -1025,6 +1026,7 @@ class MultipartWriter(Payload):
         if len(boundary) > 70:
             raise ValueError("boundary %r is too long (70 chars max)" % boundary)
 
+        self._subtype = subtype
         ctype = f"multipart/{subtype}; boundary={self._boundary_value}"
 
         super().__init__(None, content_type=ctype)
@@ -1147,7 +1149,38 @@ class MultipartWriter(Payload):
                 payload.headers[CONTENT_LENGTH] = str(size)
 
         self._parts.append((payload, encoding, te_encoding))  # type: ignore[arg-type]
+        self._ensure_boundary_unique()
         return payload
+
+    def _regenerate_boundary(self) -> None:
+        """Choose a new random boundary and update the Content-Type header."""
+        self._boundary = uuid.uuid4().hex.encode("ascii")
+        self._headers[CONTENT_TYPE] = (
+            f"multipart/{self._subtype}; boundary={self._boundary_value}"
+        )
+
+    def _ensure_boundary_unique(self) -> None:
+        """Regenerate a random boundary that collides with a part's content.
+
+        A boundary is only safe if it does not appear in the encapsulated
+        data, so when the boundary was generated randomly (not supplied by
+        the caller) and a part's content contains the delimiter, pick a new
+        one. Only parts whose content is held in memory can be inspected;
+        checking a streaming part would consume its one-shot stream. A
+        user-supplied boundary is never changed.
+        """
+        if not self._random_boundary:
+            return
+        for _ in range(100):
+            delimiter = b"--" + self._boundary
+            for part, _, _ in self._parts:
+                content = part._peek_content()
+                if content is not None and delimiter in content:
+                    break
+            else:
+                return
+            self._regenerate_boundary()
+        raise RuntimeError("Cannot generate a unique multipart boundary")
 
     def append_json(
         self, obj: Any, headers: Mapping[str, str] | None = None

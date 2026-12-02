@@ -1,0 +1,7 @@
+Added support for async file streams (async iterables, e.g. aiofiles objects) as
+:class:`~aiohttp.FormData` field values for multipart uploads: the stream is consumed
+at most once, its reader is released when the payload is closed, a read that is
+cancelled or yields fewer bytes than the announced size fails the request instead of
+sending a truncated body, and a randomly generated multipart boundary that collides
+with a part's content is regenerated
+-- by :user:`cyanWinter-coder`.

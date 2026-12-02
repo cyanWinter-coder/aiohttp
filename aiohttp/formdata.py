@@ -1,6 +1,6 @@
 import io
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import AsyncIterable, Iterable
 from typing import Any
 from urllib.parse import urlencode
 
@@ -54,14 +54,14 @@ class FormData:
         content_type: str | None = None,
         filename: str | None = None,
     ) -> None:
-        if isinstance(value, (io.IOBase, bytes, bytearray, memoryview)):
+        if isinstance(value, (io.IOBase, bytes, bytearray, memoryview, AsyncIterable)):
             self._is_multipart = True
 
         _safe_header(name)
         type_options: MultiDict[str] = MultiDict({"name": name})
         if filename is not None and not isinstance(filename, str):
             raise TypeError("filename must be an instance of str. Got: %s" % filename)
-        if filename is None and isinstance(value, io.IOBase):
+        if filename is None and isinstance(value, (io.IOBase, AsyncIterable)):
             filename = guess_filename(value, name)
         if filename is not None:
             _safe_header(filename)
@@ -86,7 +86,7 @@ class FormData:
         while to_add:
             rec = to_add.popleft()
 
-            if isinstance(rec, io.IOBase):
+            if isinstance(rec, (io.IOBase, AsyncIterable)):
                 k = guess_filename(rec, "unknown")
                 self.add_field(k, rec)  # type: ignore[arg-type]
 

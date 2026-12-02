@@ -1,5 +1,6 @@
 import asyncio
 import enum
+import inspect
 import io
 import json
 import mimetypes
@@ -24,6 +25,7 @@ from .helpers import (
     sentinel,
 )
 from .http_writer import _safe_header
+from .log import internal_logger
 from .streams import StreamReader
 from .typedefs import JSONBytesEncoder, JSONEncoder
 
@@ -205,6 +207,14 @@ class Payload(ABC):
             + b"\r\n"
         )
 
+    def _peek_content(self) -> bytes | None:
+        """Return the payload content if it is held in memory.
+
+        Returns None for streaming payloads whose content cannot be
+        inspected without consuming the stream.
+        """
+        return None
+
     @property
     def encoding(self) -> str | None:
         """Payload encoding"""
@@ -368,6 +378,9 @@ class BytesPayload(Payload):
 
     def decode(self, encoding: str = "utf-8", errors: str = "strict") -> str:
         return self._value.decode(encoding, errors)
+
+    def _peek_content(self) -> bytes:
+        return bytes(self._value)
 
     async def as_bytes(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
         """
@@ -978,7 +991,7 @@ class AsyncIterablePayload(Payload):
     _value: AsyncIterable[bytes]
     _cached_chunks: list[bytes] | None = None
     # _consumed stays False to allow reuse with cached content
-    _autoclose = True  # Iterator doesn't need explicit closing
+    _autoclose = False  # Holds an async reader that close() must release
 
     def __init__(self, value: AsyncIterable[bytes], *args: Any, **kwargs: Any) -> None:
         if not isinstance(value, AsyncIterable):
@@ -994,6 +1007,31 @@ class AsyncIterablePayload(Payload):
         super().__init__(value, *args, **kwargs)
 
         self._iter = value.__aiter__()
+        self._reader_released = False
+        self._size = self._stream_size(value)
+
+    @staticmethod
+    def _stream_size(value: AsyncIterable[bytes]) -> int | None:
+        """Best-effort size of an async file stream.
+
+        Async file objects (e.g. aiofiles) may expose a file descriptor
+        synchronously; stat it so the upload can carry a Content-Length and
+        the write can detect the stream length changing underneath it.
+        Anything without a usable fileno (async generators, network
+        streams) has an unknown size.
+        """
+        fileno = getattr(value, "fileno", None)
+        if fileno is None:
+            return None
+        try:
+            fd = fileno()
+            if not isinstance(fd, int):
+                # e.g. aiofiles wraps fileno in an executor and returns
+                # an awaitable instead of a descriptor
+                return None
+            return os.fstat(fd).st_size
+        except (OSError, TypeError, ValueError):
+            return None
 
     async def write(self, writer: AbstractStreamWriter) -> None:
         """
@@ -1028,6 +1066,11 @@ class AsyncIterablePayload(Payload):
         2. Otherwise iterates through the async iterable one chunk at a time
         3. Respects content_length constraints when specified
         4. Does NOT generate cache - that's done by as_bytes()
+        5. If the stream size is known and the stream yields a different
+           number of bytes (the underlying file changed length), raises
+           RuntimeError instead of silently sending a truncated body
+        6. On cancellation or error, releases the async reader so its
+           resources are not leaked
 
         """
         # If we have cached chunks, use them
@@ -1053,23 +1096,120 @@ class AsyncIterablePayload(Payload):
         # payload consumed up front so an interrupted write cannot be replayed
         # from a partially drained iterator.
         self._consumed = True
+        size = self._size
+        total_read = 0
 
-        try:
-            while True:
+        while True:
+            try:
                 chunk = await anext(self._iter)
-                if remaining_bytes is None:
-                    await writer.write(chunk)
-                # If we have a content length limit
-                elif remaining_bytes > 0:
-                    await writer.write(chunk[:remaining_bytes])
-                    remaining_bytes -= len(chunk)
-                # We still want to exhaust the iterator even
-                # if we have reached the content length limit
-                # since the file handle may not get closed by
-                # the iterator if we don't do this
-        except StopAsyncIteration:
-            # Iterator is exhausted
-            self._iter = None
+            except StopAsyncIteration:
+                # Iterator is exhausted: the one-shot stream is fully
+                # consumed, so its reader can be released right away.
+                self._iter = None
+                self._release_reader()
+                break
+            except BaseException:
+                # The read failed or was cancelled: the stream is dead, so
+                # release the reader to avoid leaking its resources and to
+                # make sure the partial stream cannot be mistaken for a
+                # complete body.
+                self._release_reader()
+                raise
+            total_read += len(chunk)
+            if size is not None and total_read > size:
+                # The stream grew since its size was determined, so the
+                # announced Content-Length no longer matches the body.
+                self._release_reader()
+                raise RuntimeError(
+                    "Async iterable payload size changed while reading: "
+                    f"expected {size} bytes, but the stream is still "
+                    "yielding data"
+                )
+            if remaining_bytes is None:
+                await writer.write(chunk)
+            # If we have a content length limit
+            elif remaining_bytes > 0:
+                await writer.write(chunk[:remaining_bytes])
+                remaining_bytes -= len(chunk)
+            # We still want to exhaust the iterator even
+            # if we have reached the content length limit
+            # since the file handle may not get closed by
+            # the iterator if we don't do this
+        if size is not None and total_read != size:
+            # The stream ended before yielding the announced number of
+            # bytes; fail rather than send a truncated body. The reader
+            # was already released when the stream was exhausted.
+            raise RuntimeError(
+                "Async iterable payload size changed while reading: "
+                f"expected {size} bytes, got {total_read}"
+            )
+
+    def _release_reader(self) -> None:
+        """Release the underlying async reader(s) without blocking the loop.
+
+        Any asynchronous close operation is scheduled rather than awaited,
+        so this is safe to call during cleanup and cancellation. Idempotent.
+        """
+        if self._reader_released:
+            return
+        self._reader_released = True
+        it, self._iter = self._iter, None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # No running loop: leave finalization to the event loop's
+            # asynchronous generator finalizer.
+            return
+        seen: set[int] = set()
+        for resource in (it, self._value):
+            if resource is None or id(resource) in seen:
+                continue
+            seen.add(id(resource))
+            closer = getattr(resource, "aclose", None)
+            if closer is None:
+                closer = getattr(resource, "close", None)
+            if closer is None:
+                continue
+            try:
+                result = closer()
+            except Exception as exc:
+                internal_logger.error(
+                    "Failed to close async payload reader: %s", exc, exc_info=True
+                )
+                continue
+            if inspect.isawaitable(result):
+                # Schedule the close without awaiting it: we may be running
+                # during cleanup/cancellation where suspending is not allowed.
+                close_future = asyncio.ensure_future(result)
+                # Hold a strong reference to the future to prevent it from
+                # being garbage collected before it completes.
+                _CLOSE_FUTURES.add(close_future)
+                close_future.add_done_callback(_CLOSE_FUTURES.discard)
+
+    async def close(self) -> None:
+        """
+        Close the payload, releasing the underlying async reader(s).
+
+        IMPORTANT: This method must not await anything that might not finish
+        immediately, as it may be called during cleanup/cancellation. Close
+        operations are scheduled without being awaited.
+
+        A payload whose stream was started but not exhausted (for example an
+        interrupted write that a repeated write may resume) keeps its reader;
+        it is released when the stream is exhausted or errors out. Content
+        already cached via as_bytes() remains available for replay.
+        """
+        if not (self._consumed and self._iter is not None):
+            self._release_reader()
+        if self._cached_chunks is None:
+            # Without a cache the payload cannot be replayed once its reader
+            # is gone.
+            self._consumed = True
+
+    def _peek_content(self) -> bytes | None:
+        if self._cached_chunks is not None:
+            return b"".join(self._cached_chunks)
+        return None
 
     def decode(self, encoding: str = "utf-8", errors: str = "strict") -> str:
         """Decode the payload content as a string if cached chunks are available."""
@@ -1100,6 +1240,8 @@ class AsyncIterablePayload(Payload):
         # Iterator is exhausted, cache the chunks
         self._iter = None
         self._cached_chunks = chunks
+        # The one-shot stream is fully consumed, release its reader.
+        self._release_reader()
         # Keep _consumed as False to allow reuse with cached chunks
 
         return b"".join(chunks)
