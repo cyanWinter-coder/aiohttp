@@ -158,6 +158,67 @@ async def start_tls(
         )
 
 
+class _ConnectionTicket:
+    """Ownership ticket for a single ``BaseConnector.connect`` checkout.
+
+    A ticket is created for every checkout and is the single point that
+    reconciles the connector's quota accounting when the checkout ends.
+
+    While a checkout is queued for a slot it owns no token. Once it claims
+    a pooled protocol (``_get``) or reserves a creation placeholder it owns
+    that token, which is the object registered in
+    ``BaseConnector._acquired`` / ``_acquired_per_host``.
+
+    ``settle()`` releases the owned token exactly once and wakes queued
+    waiters via ``_release_acquired``. On success the token ownership is
+    transferred to the returned :class:`Connection` with ``transfer()``; the
+    connection's own ``release()``/``close()`` path returns the slot then.
+    """
+
+    __slots__ = ("_connector", "key", "token", "_settled")
+
+    def __init__(self, connector: "BaseConnector", key: "ConnectionKey") -> None:
+        self._connector = connector
+        self.key = key
+        self.token: ResponseHandler | None = None
+        self._settled = False
+
+    def claim(self, token: ResponseHandler) -> None:
+        """Register ``token`` as this ticket's quota slot."""
+        self.token = token
+        self._connector._acquired.add(token)
+        if self._connector._limit_per_host:
+            self._connector._acquired_per_host[self.key].add(token)
+
+    def replace(self, old: ResponseHandler, new: ResponseHandler) -> None:
+        """Swap a creation placeholder for the established protocol.
+
+        The number of acquired slots is unchanged, so no waiter wakeup is
+        required.
+        """
+        self._connector._acquired.remove(old)
+        self._connector._acquired.add(new)
+        if self._connector._limit_per_host:
+            acquired_per_host = self._connector._acquired_per_host[self.key]
+            acquired_per_host.remove(old)
+            acquired_per_host.add(new)
+        self.token = new
+
+    def transfer(self) -> None:
+        """Transfer the owned token to the :class:`Connection` wrapper."""
+        self._settled = True
+
+    def settle(self) -> None:
+        """Release the ticket's slot and wake waiters. Idempotent."""
+        if self._settled:
+            return
+        self._settled = True
+        token = self.token
+        self.token = None
+        if token is not None:
+            self._connector._release_acquired(self.key, token)
+
+
 class Connection:
     """Represents a single connection."""
 
@@ -168,6 +229,7 @@ class Connection:
         "_protocol",
         "_callbacks",
         "_source_traceback",
+        "_ticket",
     )
 
     def __init__(
@@ -176,18 +238,26 @@ class Connection:
         key: "ConnectionKey",
         protocol: ResponseHandler,
         loop: asyncio.AbstractEventLoop,
+        *,
+        ticket: _ConnectionTicket | None = None,
     ) -> None:
         self._key = key
         self._connector = connector
         self._loop = loop
         self._protocol: ResponseHandler | None = protocol
         self._callbacks: list[Callable[[], None]] = []
+        self._ticket = ticket
         self._source_traceback = (
             traceback.extract_stack(sys._getframe(1)) if loop.get_debug() else None
         )
 
     def __repr__(self) -> str:
         return f"Connection<{self._key}>"
+
+    @property
+    def ticket(self) -> _ConnectionTicket | None:
+        """The ownership ticket of the checkout that produced this connection."""
+        return self._ticket
 
     def __del__(self, _warnings: Any = warnings) -> None:
         if self._protocol is not None:
@@ -648,59 +718,72 @@ class BaseConnector:
     ) -> Connection:
         """Get from pool or create new connection."""
         key = req.connection_key
-        if (conn := await self._get(key, traces)) is not None:
-            # If we do not have to wait and we can get a connection from the pool
-            # we can avoid the timeout ceil logic and directly return the connection
-            if req.proxy:
-                self._update_proxy_auth_header_and_build_proxy_req(req)
-            return conn
+        # Every checkout owns a ticket. It reconciles the quota slot on
+        # cancellation, timeout and every failure (DNS, connect, trace);
+        # a successful checkout transfers the ticket to the Connection.
+        ticket = _ConnectionTicket(self, key)
+        try:
+            if (conn := await self._get(key, traces, ticket)) is not None:
+                # If we do not have to wait and we can get a connection from the pool
+                # we can avoid the timeout ceil logic and directly return the connection
+                if req.proxy:
+                    self._update_proxy_auth_header_and_build_proxy_req(req)
+                return conn
 
-        async with ceil_timeout(timeout.connect, timeout.ceil_threshold):
-            if self._available_connections(key) <= 0:
-                await self._wait_for_available_connection(key, traces)
-                if (conn := await self._get(key, traces)) is not None:
-                    if req.proxy:
-                        self._update_proxy_auth_header_and_build_proxy_req(req)
-                    return conn
+            async with ceil_timeout(timeout.connect, timeout.ceil_threshold):
+                if self._available_connections(key) <= 0:
+                    await self._wait_for_available_connection(key, traces)
+                    if (conn := await self._get(key, traces, ticket)) is not None:
+                        if req.proxy:
+                            self._update_proxy_auth_header_and_build_proxy_req(req)
+                        return conn
 
-            placeholder = cast(
-                ResponseHandler, _TransportPlaceholder(self._placeholder_future)
-            )
-            self._acquired.add(placeholder)
-            if self._limit_per_host:
-                self._acquired_per_host[key].add(placeholder)
+                placeholder = cast(
+                    ResponseHandler, _TransportPlaceholder(self._placeholder_future)
+                )
+                ticket.claim(placeholder)
 
-            try:
-                # Traces are done inside the try block to ensure that the
-                # that the placeholder is still cleaned up if an exception
-                # is raised.
-                if traces:
-                    for trace in traces:
-                        await trace.send_connection_create_start()
-                proto = await self._create_connection(req, traces, timeout)
-                if traces:
-                    for trace in traces:
-                        await trace.send_connection_create_end()
-            except BaseException:
-                self._release_acquired(key, placeholder)
-                raise
-            else:
-                if self._closed:
-                    proto.close()
-                    raise ClientConnectionError("Connector is closed.")
+                proto: ResponseHandler | None = None
+                try:
+                    # Traces are done inside the try block to ensure that the
+                    # the placeholder is still cleaned up if an exception
+                    # is raised.
+                    if traces:
+                        for trace in traces:
+                            await trace.send_connection_create_start()
+                    proto = await self._create_connection(req, traces, timeout)
+                    if traces:
+                        for trace in traces:
+                            await trace.send_connection_create_end()
+                except BaseException:
+                    # The connection may have been established before a trace
+                    # callback failed; it is never handed to a caller, so close
+                    # it instead of leaking its transport and protocol state.
+                    if proto is not None:
+                        self._discard_protocol(key, proto)
+                    ticket.settle()
+                    raise
+                else:
+                    if self._closed:
+                        proto.close()
+                        ticket.settle()
+                        raise ClientConnectionError("Connector is closed.")
 
-        # The connection was successfully created, drop the placeholder
-        # and add the real connection to the acquired set. There should
-        # be no awaits after the proto is added to the acquired set
-        # to ensure that the connection is not left in the acquired set
-        # on cancellation.
-        self._acquired.remove(placeholder)
-        self._acquired.add(proto)
-        if self._limit_per_host:
-            acquired_per_host = self._acquired_per_host[key]
-            acquired_per_host.remove(placeholder)
-            acquired_per_host.add(proto)
-        return Connection(self, key, proto, self._loop)
+                # The connection was successfully created, drop the placeholder
+                # and add the real connection to the acquired set. There should
+                # be no awaits after the proto is added to the acquired set
+                # to ensure that the connection is not left in the acquired set
+                # on cancellation.
+                assert proto is not None
+                ticket.replace(placeholder, proto)
+                conn = Connection(self, key, proto, self._loop, ticket=ticket)
+                ticket.transfer()
+                return conn
+        except BaseException:
+            # Safety net for any exit that did not transfer ticket ownership
+            # to a Connection. settle() is idempotent.
+            ticket.settle()
+            raise
 
     async def _wait_for_available_connection(
         self, key: "ConnectionKey", traces: list["Trace"]
@@ -713,39 +796,53 @@ class BaseConnector:
         # need to loop again to check if the connection
         # slot is still available.
         attempts = 0
-        while True:
-            fut: asyncio.Future[None] = self._loop.create_future()
-            keyed_waiters = self._waiters[key]
-            keyed_waiters[fut] = None
-            if attempts:
-                # If we have waited before, we need to move the waiter
-                # to the front of the queue as otherwise we might get
-                # starved and hit the timeout.
-                keyed_waiters.move_to_end(fut, last=False)
+        try:
+            while True:
+                fut: asyncio.Future[None] = self._loop.create_future()
+                keyed_waiters = self._waiters[key]
+                keyed_waiters[fut] = None
+                if attempts:
+                    # If we have waited before, we need to move the waiter
+                    # to the front of the queue as otherwise we might get
+                    # starved and hit the timeout.
+                    keyed_waiters.move_to_end(fut, last=False)
 
-            try:
-                # Traces happen in the try block to ensure that the
-                # the waiter is still cleaned up if an exception is raised.
-                if traces:
-                    for trace in traces:
-                        await trace.send_connection_queued_start()
-                await fut
-                if traces:
-                    for trace in traces:
-                        await trace.send_connection_queued_end()
-            finally:
-                # pop the waiter from the queue if its still
-                # there and not already removed by _release_waiter
-                keyed_waiters.pop(fut, None)
-                if not self._waiters.get(key, True):
-                    del self._waiters[key]
+                try:
+                    # Traces happen in the try block to ensure that the
+                    # the waiter is still cleaned up if an exception is raised.
+                    if traces:
+                        for trace in traces:
+                            await trace.send_connection_queued_start()
+                    await fut
+                    if traces:
+                        for trace in traces:
+                            await trace.send_connection_queued_end()
+                finally:
+                    # pop the waiter from the queue if its still
+                    # there and not already removed by _release_waiter
+                    keyed_waiters.pop(fut, None)
+                    if not keyed_waiters and self._waiters.get(key) is keyed_waiters:
+                        del self._waiters[key]
 
-            if self._available_connections(key) > 0:
-                break
-            attempts += 1
+                if self._available_connections(key) > 0:
+                    break
+                attempts += 1
+        except BaseException:
+            # A cancelled or timed-out checkout (or a failing queue trace
+            # callback) may already have consumed its wakeup: _release_waiter
+            # pops the future and resolves it before the waiting task resumes,
+            # and cancellation can land at that resume. Pump the queue so the
+            # next waiter is not stranded behind the abandoned checkout.
+            # _release_waiter() only wakes a host with a free slot, so this
+            # cannot over-commit the connection limits.
+            self._release_waiter()
+            raise
 
     async def _get(
-        self, key: "ConnectionKey", traces: list["Trace"]
+        self,
+        key: "ConnectionKey",
+        traces: list["Trace"],
+        ticket: "_ConnectionTicket | None" = None,
     ) -> Connection | None:
         """Get next reusable connection for the key or None.
 
@@ -765,17 +862,32 @@ class BaseConnector:
                 if not conns:
                     # The very last connection was reclaimed: drop the key
                     del self._conns[key]
-                self._acquired.add(proto)
-                if self._limit_per_host:
-                    self._acquired_per_host[key].add(proto)
+                if ticket is not None:
+                    ticket.claim(proto)
+                else:
+                    self._acquired.add(proto)
+                    if self._limit_per_host:
+                        self._acquired_per_host[key].add(proto)
                 if traces:
                     for trace in traces:
                         try:
                             await trace.send_connection_reuseconn()
                         except BaseException:
-                            self._release_acquired(key, proto)
+                            # The protocol was claimed by this checkout but the
+                            # reuse trace failed; it is never handed out. Close
+                            # it so its transport and previous protocol state
+                            # cannot leak or be reused, then return the slot and
+                            # wake queued waiters.
+                            self._discard_protocol(key, proto)
+                            if ticket is not None:
+                                ticket.settle()
+                            else:
+                                self._release_acquired(key, proto)
                             raise
-                return Connection(self, key, proto, self._loop)
+                conn = Connection(self, key, proto, self._loop, ticket=ticket)
+                if ticket is not None:
+                    ticket.transfer()
+                return conn
 
             # Connection cannot be reused, close it
             transport = proto.transport
@@ -826,6 +938,20 @@ class BaseConnector:
             if not conns:
                 del self._acquired_per_host[key]
         self._release_waiter()
+
+    def _discard_protocol(
+        self, key: "ConnectionKey", protocol: ResponseHandler
+    ) -> None:
+        """Close a protocol a failed checkout obtained but never handed out.
+
+        Uses the same eviction rules as the dead-connection path in ``_get``
+        and the close branch of ``_release`` so the transport and any
+        half-read protocol state cannot leak or be reused by a later checkout.
+        """
+        transport = protocol.transport
+        protocol.close()
+        if key.is_ssl and not self._cleanup_closed_disabled:
+            self._cleanup_closed_transports.append(transport)
 
     def _release(
         self,
