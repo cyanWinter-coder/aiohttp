@@ -1,0 +1,9 @@
+Cancelled the ``FileResponse`` body iterator when the client connection is
+lost while a large Range or full-file transfer is still in progress: the
+validated Range/conditional/HEAD response is now built as a plan before the
+body is submitted, the transfer runs in a tracked task that the protocol
+cancels on ``connection_lost()`` and the file is closed promptly. A send
+failure on a connection that is already gone is treated as a premature
+disconnect instead of logging a traceback or attempting an error response.
+Ordinary JSON, text and cache-header responses are unchanged.
+-- by :user:`cyanWinter-coder`.

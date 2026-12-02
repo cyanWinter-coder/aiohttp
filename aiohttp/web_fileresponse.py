@@ -10,7 +10,7 @@ from enum import Enum, auto
 from mimetypes import MimeTypes
 from stat import S_ISREG
 from types import MappingProxyType
-from typing import TYPE_CHECKING, BinaryIO, Final
+from typing import TYPE_CHECKING, BinaryIO, Final, NamedTuple
 
 from . import hdrs
 from .abc import AbstractStreamWriter
@@ -73,13 +73,39 @@ class _FileResponseResult(Enum):
     NOT_MODIFIED = auto()  # 304 Not Modified
 
 
+class _FileSendPlan(NamedTuple):
+    """A validated file body ready for the submission phase.
+
+    Preparation (resolving the file, conditional and Range validation and
+    building the headers) produces this plan only after every check has
+    passed; submission then commits the headers and iterates the body.
+    """
+
+    fobj: io.BufferedReader
+    offset: int
+    byte_count: int
+
+
+_CLOSE_FUTURES: set[asyncio.Future[None]] = set()
+
+
+def _schedule_file_close(fobj: BinaryIO) -> None:
+    """Close a file object off the event loop and hold the close future.
+
+    The close is not awaited so the connection can move on as soon as the
+    response is done; the strong reference set keeps the future alive until
+    the executor has finished closing the file.
+    """
+    loop = asyncio.get_running_loop()
+    close_future = loop.run_in_executor(None, fobj.close)
+    _CLOSE_FUTURES.add(close_future)
+    close_future.add_done_callback(_CLOSE_FUTURES.remove)
+
+
 # Add custom pairs and clear the encodings map so guess_type ignores them.
 CONTENT_TYPES.encodings_map.clear()
 for content_type, extension in ADDITIONAL_CONTENT_TYPES.items():
     CONTENT_TYPES.add_type(content_type, extension)
-
-
-_CLOSE_FUTURES: set[asyncio.Future[None]] = set()
 
 
 class FileResponse(StreamResponse):
@@ -104,6 +130,10 @@ class FileResponse(StreamResponse):
         if text_charset == "":
             raise ValueError("text_charset must not be an empty string")
         self._text_charset = text_charset
+        # The task driving the file transfer, tracked so a connection loss
+        # can cancel the body iterator instead of draining the file to disk.
+        self._body_task: asyncio.Task[AbstractStreamWriter | None] | None = None
+        self._body_disconnect_cancelled = False
 
     def _seek_and_read(self, fobj: BinaryIO, offset: int, chunk_size: int) -> bytes:
         fobj.seek(offset)
@@ -315,17 +345,65 @@ class FileResponse(StreamResponse):
 
         assert fobj is not None
         try:
-            return await self._prepare_open_file(request, fobj, st, file_encoding)
+            plan = await self._prepare_open_file(request, fobj, st, file_encoding)
+        except BaseException:
+            # The file was opened but preparation failed before submission
+            # took ownership of it.
+            _schedule_file_close(fobj)
+            raise
+        if plan is None:
+            # The response is header-only (416, HEAD or an empty body), so
+            # the opened file is never iterated.
+            _schedule_file_close(fobj)
+            return self._payload_writer
+        return await self._submit_file(request, plan)
+
+    async def _submit_file(
+        self, request: "BaseRequest", plan: _FileSendPlan
+    ) -> AbstractStreamWriter | None:
+        """Commit the prepared headers and iterate the file body.
+
+        The transfer runs in a tracked task so a client disconnect observed
+        by the protocol can cancel the body iterator (and release the file)
+        without cancelling the whole request handler. Cancellation requested
+        through the disconnect hook is surfaced as a connection reset so the
+        protocol classifies it as a premature disconnect.
+        """
+        self._body_disconnect_cancelled = False
+        body_task: asyncio.Task[AbstractStreamWriter | None] = asyncio.create_task(
+            self._sendfile(request, plan.fobj, plan.offset, plan.byte_count)
+        )
+        self._body_task = body_task
+
+        def cancel_body(_exc: BaseException) -> None:
+            self._body_disconnect_cancelled = True
+            if not body_task.done():
+                body_task.cancel()
+
+        self._set_body_canceller(cancel_body)
+        try:
+            try:
+                writer = await body_task
+            except asyncio.CancelledError:
+                # Cancellation from the disconnect hook (the handler task
+                # itself is not being cancelled) becomes a disconnect error;
+                # genuine handler shutdown cancellation must keep propagating.
+                current_task = asyncio.current_task()
+                if (
+                    self._body_disconnect_cancelled
+                    and current_task is not None
+                    and current_task.cancelling() == 0
+                ):
+                    raise ConnectionResetError("Connection lost") from None
+                raise
+            return writer
         finally:
-            # We do not await here because we do not want to wait
-            # for the executor to finish before returning the response
-            # so the connection can begin servicing another request
-            # as soon as possible.
-            close_future = loop.run_in_executor(None, fobj.close)
-            # Hold a strong reference to the future to prevent it from being
-            # garbage collected before it completes.
-            _CLOSE_FUTURES.add(close_future)
-            close_future.add_done_callback(_CLOSE_FUTURES.remove)
+            self._body_task = None
+            self._set_body_canceller(None)
+            # The transfer task has finished (or been cancelled), so the file
+            # is no longer needed; close it off the event loop on every exit
+            # path, including a disconnect-cancelled body.
+            _schedule_file_close(plan.fobj)
 
     async def _prepare_open_file(
         self,
@@ -333,7 +411,14 @@ class FileResponse(StreamResponse):
         fobj: io.BufferedReader,
         st: os.stat_result,
         file_encoding: str | None,
-    ) -> AbstractStreamWriter | None:
+    ) -> _FileSendPlan | None:
+        """Validate the request and build the file send plan.
+
+        All Range, conditional and HEAD decisions are made here and the
+        response headers are finalized for header-only outcomes. For a file
+        body the validated :class:`_FileSendPlan` is returned and the actual
+        header commit plus body iteration happens in :meth:`_submit_file`.
+        """
         status = self._status
         file_size: int = st.st_size
         file_mtime: float = st.st_mtime
@@ -380,7 +465,8 @@ class FileResponse(StreamResponse):
                 # send a Content-Range header with HTTP 416
                 self._headers[hdrs.CONTENT_RANGE] = f"bytes */{file_size}"
                 self.set_status(HTTPRequestRangeNotSatisfiable.status_code)
-                return await super().prepare(request)
+                await super().prepare(request)
+                return None
 
             # If a range request has been made, convert start, end slice
             # notation into file pointer offset and count
@@ -416,7 +502,8 @@ class FileResponse(StreamResponse):
                     # byte-range-set is unsatisfiable.
                     self._headers[hdrs.CONTENT_RANGE] = f"bytes */{file_size}"
                     self.set_status(HTTPRequestRangeNotSatisfiable.status_code)
-                    return await super().prepare(request)
+                    await super().prepare(request)
+                    return None
 
                 status = HTTPPartialContent.status_code
                 # Even though you are sending the whole file, you should still
@@ -459,9 +546,10 @@ class FileResponse(StreamResponse):
 
         # If we are sending 0 bytes calling sendfile() will throw a ValueError
         if count == 0 or must_be_empty_body(request.method, status):
-            return await super().prepare(request)
+            await super().prepare(request)
+            return None
 
         # be aware that start could be None or int=0 here.
         offset = start or 0
 
-        return await self._sendfile(request, fobj, offset, count)
+        return _FileSendPlan(fobj=fobj, offset=offset, byte_count=count)

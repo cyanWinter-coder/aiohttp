@@ -5,7 +5,7 @@ import json
 import math
 import time
 import warnings
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Callable, Iterator, MutableMapping
 from concurrent.futures import Executor
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
@@ -90,6 +90,11 @@ class StreamResponse(
     _discard_body = False
     _body_length = 0
     _send_headers_immediately = True
+    # Installed by the body-sending phase; invoked by the protocol when the
+    # connection is lost while the body is still being produced. The callback
+    # must stop the body iteration (cancel its driving task or abort the
+    # transport) and release any resources it holds.
+    _body_canceller: Callable[[BaseException], None] | None = None
 
     def __init__(
         self,
@@ -127,6 +132,28 @@ class StreamResponse(
             return self._req.task
         else:
             return None
+
+    def _set_body_canceller(
+        self, canceller: Callable[[BaseException], None] | None
+    ) -> None:
+        """Register or clear the callback used to cancel the active body send."""
+        self._body_canceller = canceller
+
+    def _cancel_body(self, exc: BaseException) -> None:
+        """Cancel the body iteration after the client connection was lost.
+
+        Responses that produce their body inline (e.g. the in-memory
+        ``Response``) have no separate iterator to cancel; their writes fail
+        against the closed transport. ``FileResponse`` registers a canceller
+        that stops its file transfer and releases the file.
+        """
+        canceller = self._body_canceller
+        if canceller is None:
+            return
+        # The body phase owns the canceller only for the duration of the send;
+        # drop it before invoking so a late connection_lost cannot re-enter.
+        self._body_canceller = None
+        canceller(exc)
 
     @property
     def status(self) -> int:

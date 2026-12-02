@@ -211,6 +211,7 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         "_close",
         "_force_close",
         "_current_request",
+        "_current_response",
         "_timeout_ceil_threshold",
         "_request_in_progress",
         "_logging_enabled",
@@ -260,6 +261,7 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         # closes connections that never deliver a complete first request.
         self._keepalive = True
         self._current_request: _Request | None = None
+        self._current_response: StreamResponse | None = None
         self._manager: Server[_Request] | None = manager
         self._request_handler: _RequestHandler[_Request] | None = (
             manager.request_handler
@@ -451,6 +453,14 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
             if exc is None:
                 exc = ConnectionResetError("Connection lost")
             self._current_request._cancel(exc)
+
+        # Let the response stop producing its body (e.g. a FileResponse still
+        # reading from disk) instead of running the iterator to completion and
+        # then trying to send an error page on the dead connection.
+        if self._current_response is not None:
+            self._current_response._cancel_body(
+                exc if exc is not None else ConnectionResetError("Connection lost")
+            )
 
         if handler_cancellation and self._task_handler is not None:
             self._task_handler.cancel()
@@ -908,15 +918,39 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                 status=exc.status, reason=exc.reason, text=exc.text, headers=exc.headers
             )
             prepare_meth = resp.prepare
+
+        # Expose the response currently being sent so connection_lost() can
+        # cancel its body iterator instead of letting it run to completion.
+        self._current_response = resp
         try:
-            await prepare_meth(request)
-            await resp.write_eof()
-        except ConnectionError:
-            await self.log_access(request, resp, start_time)
-            return resp, True
+            try:
+                await prepare_meth(request)
+                await resp.write_eof()
+            except ConnectionError:
+                await self.log_access(request, resp, start_time)
+                return resp, True
+            except Exception as exc:
+                # If the transport is already gone, a failure while preparing
+                # or sending the body is a client disconnect. Logging a
+                # traceback and sending an error page would be pointless:
+                # the peer is no longer there and the connection is closing.
+                if self._transport_is_gone(request):
+                    self.log_debug(
+                        "Ignored premature client disconnection", exc_info=exc
+                    )
+                    await self.log_access(request, resp, start_time)
+                    return resp, True
+                raise
+        finally:
+            self._current_response = None
 
         await self.log_access(request, resp, start_time)
         return resp, False
+
+    @staticmethod
+    def _transport_is_gone(request: BaseRequest) -> bool:
+        transport = request.transport
+        return transport is None or transport.is_closing()
 
     def handle_error(
         self,
